@@ -40,7 +40,7 @@ pwsh -NoProfile -File tests/powershell/run-tests.ps1
 Also parse scripts before finishing:
 
 ```bash
-bash -n scripts/memory-doctor.sh scripts/link-memory.sh tests/bash/run-tests.sh
+bash -n scripts/memory-doctor.sh scripts/link-memory.sh scripts/claude-sessions.sh tests/bash/run-tests.sh
 ```
 
 ```powershell

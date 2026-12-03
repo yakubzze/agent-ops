@@ -8,6 +8,14 @@ formats and command behaviour.
 
 ### Added
 
+- `claude-sessions` lists the latest Claude Code sessions from every folder,
+  newest first, and resumes the one you pick from its own folder. Claude Code
+  files a session under the folder it started in, and `claude --resume` finds
+  it only from there; `/resume` shows other folders with Ctrl+A but leaves the
+  `cd` to you (Claude Code 2.1.334, checked 2026-12-03). A session open in
+  another window is marked, and opening it twice asks first; `--pick` / `-Pick`
+  refuses. Search ignores case and common accents. It reads at most the first
+  64 KiB and the last 256 KiB of a transcript, and never writes to one.
 - `memory-doctor` hook mode, `-Hook` / `--hook`, for a `SessionStart` hook. It
   implies quiet, prints nothing when the result is healthy, and otherwise prints
   a compact plain-text report on stdout: the entries that need attention (at

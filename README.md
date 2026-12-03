@@ -323,6 +323,44 @@ Claims in `NOW.md` help sessions coordinate, but they are signals, not locks. Se
 [the concurrency rule](PROTOCOL.md#rule-2--one-working-tree-one-writer) and the
 [worked claim](examples/claim.md).
 
+## Getting back to a session
+
+Claude Code files every session under the folder it was started in, and
+`claude --resume` finds it only from there. Once sessions spread over many
+folders, getting back to yesterday's work starts with remembering where you
+stood when you began it. `/resume` lists every project with Ctrl+A, but for a session from another folder
+it prints a `cd … && claude --resume …` line for you to run instead.
+
+`claude-sessions` does both steps. It lists the latest sessions from every
+folder, newest first, and resumes the one you pick in its own folder:
+
+```text
+$ cr
+Recent Claude Code sessions, newest first:
+  1  now    ● Release notes for 0.3 · check the changelog wording…  agent-ops
+  2  2 h      Invoice export · why does the CSV drop the VAT column…  billing-api
+  3  1 d    × Logo sketches · try a heavier weight…                   logo-2026
+     ● open in another window
+     × folder no longer exists
+Number to resume, words to search, Enter to quit:
+```
+
+Type a number to resume it, or words to search titles, last prompts and folders;
+case and common accents are ignored. A session open in another window is marked,
+and opening it a second time asks first: two windows writing one session breaks
+the [one-writer rule](PROTOCOL.md#rule-2--one-working-tree-one-writer) too. It
+reads Claude Code's transcripts, an undocumented format, and never writes to them.
+
+```bash
+# ~/.zshrc or ~/.bashrc
+alias cr="$HOME/git/agent-ops/scripts/claude-sessions.sh"
+```
+
+```powershell
+# $PROFILE
+function cr { & "$HOME/git/agent-ops/scripts/claude-sessions.ps1" @args }
+```
+
 ## Files in this repository
 
 | Path | Purpose |
@@ -335,6 +373,7 @@ Claims in `NOW.md` help sessions coordinate, but they are signals, not locks. Se
 | `templates/memory-note.md` | One durable note = one fact |
 | `scripts/memory-doctor.*` | Read-only audit of the on-disk memory layout and of a declared `autoMemoryDirectory` |
 | `scripts/link-memory.*` | Migration with dry run, conflict refusal and rollback |
+| `scripts/claude-sessions.*` | Lists recent Claude Code sessions from every folder and resumes one in its own folder |
 | `examples/claim.md` | A worked coordination claim |
 | `examples/claude-settings.json` | Minimal native memory-directory settings file |
 
@@ -351,6 +390,7 @@ guidance, two tools, no second copy to drift.
 | Bash tooling | macOS and Linux; exercised in CI on GitHub-hosted macOS and Ubuntu runners |
 | PowerShell tooling | PowerShell 7 on Windows, macOS and Linux; Windows uses a directory junction |
 | Git Bash on Windows | Read-only doctor; the Bash linker refuses, so use the PowerShell one |
+| Session picker | Claude Code 2.1.322 to 2.1.334 transcripts, an undocumented format; in Git Bash it cannot see which sessions are open |
 | Other coding agents | Rules and templates transfer; no storage adapter ships yet |
 
 This describes what has been tested, not everything these files might happen to

@@ -16,6 +16,7 @@ if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyCo
 $repoRoot = [IO.Path]::GetFullPath((Join-Path (Join-Path $PSScriptRoot '..') '..'))
 $linker = Join-Path $repoRoot 'scripts/link-memory.ps1'
 $doctor = Join-Path $repoRoot 'scripts/memory-doctor.ps1'
+$sessionsScript = Join-Path $repoRoot 'scripts/claude-sessions.ps1'
 $pwsh = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
 $script:passed = 0
 $script:failed = 0
@@ -287,8 +288,8 @@ function Get-CanonicalFullPath {
 }
 
 try {
-  Test-Case 'both scripts parse without errors' {
-    foreach ($file in @($linker, $doctor)) {
+  Test-Case 'all scripts parse without errors' {
+    foreach ($file in @($linker, $doctor, $sessionsScript)) {
       $tokens = $null
       $errors = $null
       [void] [Management.Automation.Language.Parser]::ParseFile($file, [ref] $tokens, [ref] $errors)
@@ -937,6 +938,176 @@ try {
     Assert-Match $hook.Stdout 'UNREADABLE\s+project-one'
     Assert-Match $hook.Stdout 'UNREADABLE\s+project-two'
     Assert-Match $hook.Stdout '(?m)^UNREADABLE: the target exists but some content could not be read'
+  }
+
+  # --- claude-sessions -----------------------------------------------------
+
+  function New-Transcript {
+    # Writes a transcript the way Claude Code files one: under the folder named
+    # after the working directory (or -FolderOf), one JSON record per line.
+    param(
+      [Parameter(Mandatory)] [string] $Config,
+      [Parameter(Mandatory)] [string] $Cwd,
+      [Parameter(Mandatory)] [string] $Id,
+      [object[]] $Records = @(),
+      [string] $FolderOf
+    )
+    if (-not $FolderOf) { $FolderOf = $Cwd }
+    $folder = Join-Path (Join-Path $Config 'projects') ($FolderOf -replace '[^A-Za-z0-9]', '-')
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    $first = [ordered] @{ type = 'user'; cwd = $Cwd; sessionId = $Id; message = [ordered] @{ role = 'user'; content = 'hi' } }
+    $lines = @($first) + $Records | ForEach-Object {
+      if ($_ -is [string]) { $_ } else { $_ | ConvertTo-Json -Compress -Depth 5 }
+    }
+    $path = Join-Path $folder "$Id.jsonl"
+    [IO.File]::WriteAllText($path, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+    return $path
+  }
+
+  function Invoke-Sessions {
+    # Titles and marks are not ASCII: read both streams as UTF-8.
+    param([Parameter(Mandatory)] [object[]] $Arguments)
+    $result = Invoke-ToolSplit (@('-File', $sessionsScript) + $Arguments)
+    return [pscustomobject] @{ Code = $result.Code; Output = $result.Stdout + $result.Stderr }
+  }
+
+  function New-SessionsRoot {
+    $root = New-TestRoot
+    $config = Join-Path $root 'config'
+    New-Item -ItemType Directory -Path (Join-Path $config 'projects') -Force | Out-Null
+    return [pscustomobject] @{ Root = $root; Config = $config }
+  }
+
+  function New-WorkFolder {
+    param([Parameter(Mandatory)] [string] $Root, [Parameter(Mandatory)] [string] $Name)
+    return (New-Item -ItemType Directory -Path (Join-Path (Join-Path $Root 'work') $Name) -Force).FullName
+  }
+
+  Test-Case 'sessions list newest first and resume in their folder' {
+    $tree = New-SessionsRoot
+    $alpha = New-WorkFolder $tree.Root 'alpha'
+    $beta = New-WorkFolder $tree.Root 'beta'
+    $a = '11111111-1111-4111-8111-111111111111'
+    $b = '22222222-2222-4222-8222-222222222222'
+    $old = New-Transcript $tree.Config $alpha $a @(
+      [ordered] @{ type = 'ai-title'; aiTitle = 'Generated alpha' },
+      [ordered] @{ type = 'custom-title'; customTitle = 'Named alpha' })
+    (Get-Item -LiteralPath $old).LastWriteTime = (Get-Date).AddDays(-30)
+    $new = New-Transcript $tree.Config $beta $b @([ordered] @{ type = 'ai-title'; aiTitle = 'Beta work' })
+    # Neither a subagent transcript nor a file without a session id is a session.
+    $subagents = New-Item -ItemType Directory -Path (Join-Path ($new -replace '\.jsonl$', '') 'subagents') -Force
+    $stray = "{`"type`":`"ai-title`",`"aiTitle`":`"Subagent`"}`n" + ([ordered] @{ type = 'user'; cwd = $beta } | ConvertTo-Json -Compress)
+    Set-Content -LiteralPath (Join-Path $subagents.FullName 'agent-1.jsonl') -Value $stray
+    Set-Content -LiteralPath (Join-Path (Split-Path $new) 'notes.jsonl') -Value ($stray -replace 'Subagent', 'Stray')
+
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, '-List')
+    Assert-Equal 0 $result.Code $result.Output
+    Assert-Match $result.Output '(?s)Beta work.*Named alpha'
+    Assert-True ($result.Output -notmatch 'Generated alpha|Subagent|Stray') "unexpected entry:`n$($result.Output)"
+
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, '-Pick', '2', '-DryRun')
+    Assert-Equal 0 $result.Code $result.Output
+    Assert-Match $result.Output ('(?m)^cd ' + [regex]::Escape($alpha) + '\s*$')
+    Assert-Match $result.Output ('(?m)^claude --resume ' + $a + '\s*$')
+  }
+
+  Test-Case 'sessions belong to the folder that holds them' {
+    $tree = New-SessionsRoot
+    $alpha = New-WorkFolder $tree.Root 'alpha'
+    $other = New-WorkFolder $tree.Root 'other'
+    $moved = New-WorkFolder $tree.Root 'moved'
+    # A later working directory elsewhere, such as a tool's shell, does not move it.
+    New-Transcript $tree.Config $alpha '33333333-3333-4333-8333-333333333333' @(
+      [ordered] @{ type = 'ai-title'; aiTitle = 'Stays home' },
+      [ordered] @{ type = 'attachment'; cwd = $other }) | Out-Null
+    # A relocated session belongs to the folder it moved to.
+    New-Transcript $tree.Config $alpha '44444444-4444-4444-8444-444444444444' -FolderOf $moved -Records @(
+      [ordered] @{ type = 'ai-title'; aiTitle = 'Moved away' },
+      [ordered] @{ type = 'relocated'; relocatedCwd = $moved }) | Out-Null
+
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, 'stays', 'home', '-Pick', '1', '-DryRun')
+    Assert-Equal 0 $result.Code $result.Output
+    Assert-Match $result.Output ('(?m)^cd ' + [regex]::Escape($alpha) + '\s*$')
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, 'moved away', '-Pick', '1', '-DryRun')
+    Assert-Equal 0 $result.Code $result.Output
+    Assert-Match $result.Output ('(?m)^cd ' + [regex]::Escape($moved) + '\s*$')
+  }
+
+  Test-Case 'sessions search ignores case and accents' {
+    $tree = New-SessionsRoot
+    $work = New-WorkFolder $tree.Root 'work'
+    New-Transcript $tree.Config $work '55555555-5555-4555-8555-555555555555' @(
+      [ordered] @{ type = 'ai-title'; aiTitle = 'Żółw w ogrodzie' }) | Out-Null
+    New-Transcript $tree.Config $work '66666666-6666-4666-8666-666666666666' @(
+      [ordered] @{ type = 'ai-title'; aiTitle = 'Something else' }) | Out-Null
+
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, 'ZOLW', '-List')
+    Assert-Equal 0 $result.Code $result.Output
+    Assert-Match $result.Output 'Żółw w ogrodzie'
+    Assert-True ($result.Output -notmatch 'Something else') "search did not filter:`n$($result.Output)"
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, 'nothing-like-this', '-List')
+    Assert-Equal 0 $result.Code $result.Output
+    Assert-Match $result.Output 'No sessions match'
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, 'nothing-like-this', '-Pick', '1')
+    Assert-Equal 1 $result.Code $result.Output
+  }
+
+  Test-Case 'sessions read the latest title of a large transcript' {
+    $tree = New-SessionsRoot
+    $work = New-WorkFolder $tree.Root 'work'
+    $filler = '{"type":"progress","data":"' + ('0' * 1000) + '"}'
+    $records = @([ordered] @{ type = 'ai-title'; aiTitle = 'Old title' }) + @($filler) * 400 +
+      @([ordered] @{ type = 'ai-title'; aiTitle = 'New title' })
+    New-Transcript $tree.Config $work '77777777-7777-4777-8777-777777777777' $records | Out-Null
+
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, '-List')
+    Assert-Equal 0 $result.Code $result.Output
+    Assert-Match $result.Output 'New title'
+    Assert-True ($result.Output -notmatch 'Old title') "an older title won:`n$($result.Output)"
+  }
+
+  Test-Case 'sessions refuse one open elsewhere or without its folder' {
+    $tree = New-SessionsRoot
+    $alpha = New-WorkFolder $tree.Root 'alpha'
+    $gone = Join-Path (Join-Path $tree.Root 'work') 'gone'
+    $a = '88888888-8888-4888-8888-888888888888'
+    New-Transcript $tree.Config $alpha $a @([ordered] @{ type = 'ai-title'; aiTitle = 'Open one' }) | Out-Null
+    $old = New-Transcript $tree.Config $gone '99999999-9999-4999-8999-999999999999' @(
+      [ordered] @{ type = 'ai-title'; aiTitle = 'Gone one' })
+    (Get-Item -LiteralPath $old).LastWriteTime = (Get-Date).AddDays(-30)
+    # This test's own process stands in for a running Claude Code process.
+    $running = New-Item -ItemType Directory -Path (Join-Path $tree.Config 'sessions') -Force
+    [ordered] @{ pid = $PID; sessionId = $a; cwd = $alpha } | ConvertTo-Json -Compress |
+      Set-Content -LiteralPath (Join-Path $running.FullName "$PID.json")
+
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, '-List')
+    Assert-Equal 0 $result.Code $result.Output
+    Assert-Match $result.Output '● Open one'
+    Assert-Match $result.Output 'open in another window'
+    Assert-Match $result.Output '× Gone one'
+    Assert-Match $result.Output 'folder no longer exists'
+
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, '-Pick', '1', '-DryRun')
+    Assert-Equal 1 $result.Code $result.Output
+    Assert-Match $result.Output 'open in another window \(process'
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, '-Pick', '2', '-DryRun')
+    Assert-Equal 1 $result.Code $result.Output
+    Assert-Match $result.Output 'no longer exists'
+  }
+
+  Test-Case 'sessions invalid input is exit 2' {
+    $tree = New-SessionsRoot
+    foreach ($arguments in @(
+        @('-ConfigDir', $tree.Config, '-Bogus'),
+        @('-ConfigDir', $tree.Config, '-Count', '0'),
+        @('-ConfigDir', $tree.Config, '-List', '-Pick', '1'),
+        @('-ConfigDir', (Join-Path $tree.Root 'missing'), '-List'))) {
+      $result = Invoke-Sessions $arguments
+      Assert-Equal 2 $result.Code "$($arguments -join ' '): $($result.Output)"
+    }
+    $result = Invoke-Sessions @('-ConfigDir', $tree.Config, '-List')
+    Assert-Equal 0 $result.Code $result.Output
+    Assert-Match $result.Output 'No Claude Code sessions'
   }
 
   if (-not $IsWindows) {

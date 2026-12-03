@@ -9,6 +9,7 @@ SCRIPT_DIR=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd -P)
 REPO_ROOT=$(CDPATH='' cd -P -- "$SCRIPT_DIR/../.." && pwd -P)
 LINKER=$REPO_ROOT/scripts/link-memory.sh
 DOCTOR=$REPO_ROOT/scripts/memory-doctor.sh
+SESSIONS=$REPO_ROOT/scripts/claude-sessions.sh
 
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/agent-ops-bash-tests.XXXXXX") || exit 1
 trap 'rm -rf "$TEST_ROOT"' EXIT HUP INT TERM
@@ -840,6 +841,175 @@ test_doctor_settings_check_survives_without_jq() {
   assert_contains 'SYNCED settings file' || return 1
 }
 
+# --- claude-sessions -------------------------------------------------------
+
+sessions() {
+  "$SESSIONS" "$@"
+}
+
+slug_of() {
+  printf '%s' "${1//[!A-Za-z0-9]/-}"
+}
+
+# Writes a transcript the way Claude Code files one, under the folder named
+# after its working directory, and sets TRANSCRIPT. Further arguments are extra
+# JSON lines.
+make_transcript() {
+  local config=$1 cwd=$2 id=$3 folder line
+  shift 3
+  folder=$config/projects/$(slug_of "$cwd")
+  mkdir -p "$folder"
+  {
+    printf '{"type":"user","cwd":"%s","sessionId":"%s","message":{"role":"user","content":"hi"}}\n' "$cwd" "$id"
+    for line in "$@"; do printf '%s\n' "$line"; done
+  } >"$folder/$id.jsonl"
+  TRANSCRIPT=$folder/$id.jsonl
+}
+
+assert_order() {
+  case "$OUTPUT" in
+    *"$1"*"$2"*) return 0 ;;
+    *) printf '    expected %s before %s:\n%s\n' "$1" "$2" "$OUTPUT" >&2; return 1 ;;
+  esac
+}
+
+test_sessions_list_newest_first_and_resume_in_their_folder() {
+  new_case
+  local config=$CASE_DIR/config alpha=$CASE_DIR/work/alpha beta=$CASE_DIR/work/beta
+  local a=11111111-1111-4111-8111-111111111111 b=22222222-2222-4222-8222-222222222222
+  mkdir -p "$alpha" "$beta"
+  make_transcript "$config" "$alpha" "$a" \
+    '{"type":"ai-title","aiTitle":"Generated alpha","sessionId":"x"}' \
+    '{"type":"custom-title","customTitle":"Named alpha","sessionId":"x"}'
+  touch -t 202601010000 "$TRANSCRIPT"
+  make_transcript "$config" "$beta" "$b" '{"type":"ai-title","aiTitle":"Beta work","sessionId":"x"}'
+  # Neither a subagent transcript nor a file without a session id is a session.
+  mkdir -p "${TRANSCRIPT%.jsonl}/subagents"
+  printf '{"type":"ai-title","aiTitle":"Subagent"}\n{"type":"user","cwd":"%s"}\n' "$beta" \
+    >"${TRANSCRIPT%.jsonl}/subagents/agent-1.jsonl"
+  printf '{"type":"ai-title","aiTitle":"Stray"}\n{"type":"user","cwd":"%s"}\n' "$beta" \
+    >"${TRANSCRIPT%/*}/notes.jsonl"
+
+  run_cmd sessions --config-dir "$config" --list
+  assert_status 0 || return 1
+  assert_order 'Beta work' 'Named alpha' || return 1
+  assert_not_contains 'Generated alpha' || return 1
+  assert_not_contains 'Subagent' || return 1
+  assert_not_contains 'Stray' || return 1
+
+  run_cmd sessions --config-dir "$config" --pick 2 --dry-run
+  assert_status 0 || return 1
+  assert_contains "cd $alpha" || return 1
+  assert_contains "claude --resume $a" || return 1
+}
+
+test_sessions_belong_to_the_folder_that_holds_them() {
+  new_case
+  local config=$CASE_DIR/config alpha=$CASE_DIR/work/alpha other=$CASE_DIR/work/other moved=$CASE_DIR/work/moved
+  local a=33333333-3333-4333-8333-333333333333 b=44444444-4444-4444-8444-444444444444
+  mkdir -p "$alpha" "$other" "$moved"
+  # A later working directory elsewhere, such as a tool's shell, does not move it.
+  make_transcript "$config" "$alpha" "$a" \
+    '{"type":"ai-title","aiTitle":"Stays home","sessionId":"x"}' \
+    "{\"type\":\"attachment\",\"cwd\":\"$other\"}"
+  # A relocated session belongs to the folder it moved to.
+  make_transcript "$config" "$alpha" "$b" \
+    '{"type":"ai-title","aiTitle":"Moved away","sessionId":"x"}' \
+    "{\"type\":\"relocated\",\"sessionId\":\"$b\",\"relocatedCwd\":\"$moved\"}"
+  mkdir -p "$config/projects/$(slug_of "$moved")"
+  mv "$TRANSCRIPT" "$config/projects/$(slug_of "$moved")/"
+
+  run_cmd sessions --config-dir "$config" 'stays home' --pick 1 --dry-run
+  assert_status 0 || return 1
+  assert_contains "cd $alpha" || return 1
+  run_cmd sessions --config-dir "$config" 'moved away' --pick 1 --dry-run
+  assert_status 0 || return 1
+  assert_contains "cd $moved" || return 1
+}
+
+test_sessions_search_ignores_case_and_accents() {
+  new_case
+  local config=$CASE_DIR/config work=$CASE_DIR/work
+  mkdir -p "$work"
+  make_transcript "$config" "$work" 55555555-5555-4555-8555-555555555555 \
+    '{"type":"ai-title","aiTitle":"Żółw w ogrodzie","sessionId":"x"}'
+  make_transcript "$config" "$work" 66666666-6666-4666-8666-666666666666 \
+    '{"type":"ai-title","aiTitle":"Something else","sessionId":"x"}'
+
+  run_cmd sessions --config-dir "$config" ZOLW --list
+  assert_status 0 || return 1
+  assert_contains 'Żółw w ogrodzie' || return 1
+  assert_not_contains 'Something else' || return 1
+  run_cmd sessions --config-dir "$config" nothing-like-this --list
+  assert_status 0 || return 1
+  assert_contains 'No sessions match' || return 1
+  run_cmd sessions --config-dir "$config" nothing-like-this --pick 1
+  assert_status 1 || return 1
+}
+
+test_sessions_read_the_latest_title_of_a_large_transcript() {
+  new_case
+  local config=$CASE_DIR/config work=$CASE_DIR/work filler i=0
+  mkdir -p "$work"
+  make_transcript "$config" "$work" 77777777-7777-4777-8777-777777777777 \
+    '{"type":"ai-title","aiTitle":"Old title","sessionId":"x"}'
+  filler=$(printf '%01000d' 0)
+  {
+    while [ "$i" -lt 400 ]; do
+      printf '{"type":"progress","data":"%s"}\n' "$filler"
+      i=$((i + 1))
+    done
+    printf '%s\n' '{"type":"ai-title","aiTitle":"New title","sessionId":"x"}'
+  } >>"$TRANSCRIPT"
+
+  run_cmd sessions --config-dir "$config" --list
+  assert_status 0 || return 1
+  assert_contains 'New title' || return 1
+  assert_not_contains 'Old title' || return 1
+}
+
+test_sessions_refuse_one_open_elsewhere_or_without_its_folder() {
+  new_case
+  local config=$CASE_DIR/config alpha=$CASE_DIR/work/alpha gone=$CASE_DIR/work/gone
+  local a=88888888-8888-4888-8888-888888888888 b=99999999-9999-4999-8999-999999999999
+  mkdir -p "$alpha" "$config/sessions"
+  make_transcript "$config" "$alpha" "$a" '{"type":"ai-title","aiTitle":"Open one","sessionId":"x"}'
+  make_transcript "$config" "$gone" "$b" '{"type":"ai-title","aiTitle":"Gone one","sessionId":"x"}'
+  touch -t 202601010000 "$TRANSCRIPT"
+  # This test's own shell stands in for a running Claude Code process.
+  printf '{"pid":%s,"sessionId":"%s","cwd":"%s"}\n' "$$" "$a" "$alpha" >"$config/sessions/$$.json"
+
+  run_cmd sessions --config-dir "$config" --list
+  assert_status 0 || return 1
+  assert_contains '● Open one' || return 1
+  assert_contains 'open in another window' || return 1
+  assert_contains '× Gone one' || return 1
+  assert_contains 'folder no longer exists' || return 1
+
+  run_cmd sessions --config-dir "$config" --pick 1 --dry-run
+  assert_status 1 || return 1
+  assert_contains 'open in another window (process' || return 1
+  run_cmd sessions --config-dir "$config" --pick 2 --dry-run
+  assert_status 1 || return 1
+  assert_contains 'no longer exists' || return 1
+}
+
+test_sessions_invalid_input_is_exit_2() {
+  new_case
+  mkdir -p "$CASE_DIR/config/projects"
+  run_cmd sessions --config-dir "$CASE_DIR/config" --bogus
+  assert_status 2 || return 1
+  run_cmd sessions --config-dir "$CASE_DIR/config" --count 0
+  assert_status 2 || return 1
+  run_cmd sessions --config-dir "$CASE_DIR/config" --list --pick 1
+  assert_status 2 || return 1
+  run_cmd sessions --config-dir "$CASE_DIR/missing" --list
+  assert_status 2 || return 1
+  run_cmd sessions --config-dir "$CASE_DIR/config" --list
+  assert_status 0 || return 1
+  assert_contains 'No Claude Code sessions' || return 1
+}
+
 run_test 'argument errors use exit 2' test_argument_errors_are_exit_2
 run_test 'relative dry run is read-only' test_relative_dry_run_is_read_only
 run_test 'every destination entry causes refusal' test_every_entry_causes_conflict_refusal
@@ -869,6 +1039,12 @@ run_test 'doctor hook mode reports problems on stdout and exits 0' test_doctor_h
 run_test 'doctor hook mode reports argument errors and exits 0' test_doctor_hook_reports_argument_errors_and_exits_0
 run_test 'doctor hook mode reports an unexpected failure and exits 0' test_doctor_hook_reports_an_unexpected_failure
 run_test 'doctor hook mode caps the problem lines it prints' test_doctor_hook_caps_the_lines_it_prints
+run_test 'sessions list newest first and resume in their folder' test_sessions_list_newest_first_and_resume_in_their_folder
+run_test 'sessions belong to the folder that holds them' test_sessions_belong_to_the_folder_that_holds_them
+run_test 'sessions search ignores case and accents' test_sessions_search_ignores_case_and_accents
+run_test 'sessions read the latest title of a large transcript' test_sessions_read_the_latest_title_of_a_large_transcript
+run_test 'sessions refuse one open elsewhere or without its folder' test_sessions_refuse_one_open_elsewhere_or_without_its_folder
+run_test 'sessions invalid input is exit 2' test_sessions_invalid_input_is_exit_2
 
 if [ "$NATIVE_LINKS" -eq 1 ]; then
   run_test 'nested symbolic links are refused without mutation' test_linker_rejects_nested_symbolic_links

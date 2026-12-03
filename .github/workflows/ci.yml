@@ -39,7 +39,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Parse Bash scripts
-        run: bash -n scripts/memory-doctor.sh scripts/link-memory.sh tests/bash/run-tests.sh
+        run: bash -n scripts/memory-doctor.sh scripts/link-memory.sh scripts/claude-sessions.sh tests/bash/run-tests.sh
 
       - name: Run Bash integration tests
         run: bash tests/bash/run-tests.sh
